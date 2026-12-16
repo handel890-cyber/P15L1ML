@@ -42,7 +42,7 @@ def cargar_y_limpiar_hoja(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
     df = df.loc[:, ~df.columns.str.startswith("Unnamed:")]
     df = df.dropna(how="all")
 
-    # Respaldo: reconstruir filas partidas si alguien sube un recorte con saltos de línea
+    # Respaldo: reconstruir filas partidas si se sube un recorte con saltos de línea
     tiene_partidas = (
         "FECHA" in df.columns
         and df["FECHA"].isna().any()
@@ -221,12 +221,7 @@ def generar_redaccion_gemini(
     disponibilidad: str
 ) -> str:
     clave_limpia = api_key.strip().strip('"').strip("'")
-
-    # Claves AQ. pertenecen a Vertex AI; claves AIza pertenecen a Google AI Studio
-    if clave_limpia.startswith("AQ."):
-        client = genai.Client(vertexai=True, api_key=clave_limpia)
-    else:
-        client = genai.Client(api_key=clave_limpia)
+    client = genai.Client(vertexai=False, api_key=clave_limpia)
 
     registros_texto = []
     for _, r in eventos_df.iterrows():
