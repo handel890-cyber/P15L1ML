@@ -2,8 +2,7 @@ import io
 import os
 import pandas as pd
 import streamlit as st
-from google import genai
-from google.genai import errors as genai_errors
+from groq import Groq
 
 st.set_page_config(page_title="Generador de Reporte Semanal - L1ML", layout="wide")
 
@@ -132,7 +131,6 @@ def clasificar_evento_sen(row, dividir_ocupacion: bool = False) -> str:
     desc = row.get("DESCRIPCIÓN", "").upper()
     rep_ev = row.get("Reporte Eventos", "")
 
-    # Priorizar valor exacto de la columna EVENTO del archivo maestro
     if ev == "AGUJAS SIN COMPROBACION":
         return "Agujas sin comprobación"
     if ev == "SEÑALES FUERA DE CONTROL":
@@ -150,7 +148,6 @@ def clasificar_evento_sen(row, dividir_ocupacion: bool = False) -> str:
             return "Ocupación Intempestiva"
         return "Ocupación CV"
 
-    # Respaldo por texto si EVENTO viniera vacío
     texto_total = f"{ev} {diag} {desc}"
     if "AGUJA" in texto_total or "CAMBIAVIA" in texto_total or "CAMBIAVÍA" in texto_total:
         return "Agujas sin comprobación"
@@ -211,7 +208,7 @@ def calcular_bloque_sen(df_sem: pd.DataFrame, dividir_ocupacion: bool = False) -
     return "\n".join(lineas)
 
 
-def generar_redaccion_gemini(
+def generar_redaccion_groq(
     api_key: str,
     saludo: str,
     semana: str,
@@ -221,7 +218,7 @@ def generar_redaccion_gemini(
     disponibilidad: str
 ) -> str:
     clave_limpia = api_key.strip().strip('"').strip("'")
-    client = genai.Client(vertexai=False, api_key=clave_limpia)
+    client = Groq(api_key=clave_limpia)
 
     registros_texto = []
     for _, r in eventos_df.iterrows():
@@ -289,6 +286,7 @@ SEMANA_{semana}
 5. Usa "T03" en lugar de "Tren N° 03", "MR" en lugar de "Material Rodante", "CdV" en lugar de "circuito de vía", y "hrs." para horas.
 6. Limpia el texto: quita "Pérdida de:", "por demoras en el trayecto", y las listas extensas de números de carreras afectadas. Une Descripción + Diagnóstico + Trabajos realizados + (OT) al final si existe.
 7. NO incluyas "Eventos en Señalización" ni "Notas:" al final (el programa los agregará automáticamente).
+8. Entrega ÚNICAMENTE el texto final del correo, sin comentarios introductorios ni bloques de código markdown.
 
 EVENTOS DE LA SEMANA ({semana}):
 {chr(10).join(registros_texto) if registros_texto else "Ningún evento marcado para reporte."}
@@ -298,19 +296,29 @@ DISPONIBILIDAD DE FLOTA REPORTADA:
 """
 
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Eres un especialista en reportes operacionales ferroviarios de Línea 1 del Metro de Lima. Respondes únicamente con el texto del correo solicitado."
+                },
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            model="llama-3.3-70b-versatile",
+            temperature=0.1,
         )
-        return response.text.strip()
-    except genai_errors.APIError as e:
-        raise RuntimeError(f"Error de API Gemini (HTTP {e.code}): {e.message}")
+        return chat_completion.choices[0].message.content.strip()
+    except Exception as e:
+        raise RuntimeError(f"Error de API Groq: {e}")
 
 
 # --- INTERFAZ STREAMLIT ---
 st.title("Generador Automático de Reporte Semanal - L1ML")
 
-api_key = obtener_secreto("GEMINI_API_KEY")
+api_key = obtener_secreto("GROQ_API_KEY") or obtener_secreto("GEMINI_API_KEY")
 password_app = obtener_secreto("APP_PASSWORD", "L1ML2026")
 
 with st.sidebar:
@@ -343,7 +351,6 @@ if archivo is not None:
     file_bytes = archivo.getvalue()
     hojas = obtener_hojas_excel(file_bytes)
 
-    # Seleccionar automáticamente "EVENTOS P.15 SEÑ" si existe
     idx_default = hojas.index("EVENTOS P.15 SEÑ") if "EVENTOS P.15 SEÑ" in hojas else 0
 
     col_h, col_a, col_s = st.columns([2, 1, 2])
@@ -353,7 +360,6 @@ if archivo is not None:
     with st.spinner(f"Cargando hoja '{hoja_sel}'..."):
         df_full = cargar_y_limpiar_hoja(file_bytes, hoja_sel)
 
-    # PRIMER FILTRO: AÑO (Col. N) y #SEMANA (Col. M)
     anios_disp = sorted(df_full["AÑO"].dropna().unique().tolist(), reverse=True) if "AÑO" in df_full.columns else []
     with col_a:
         anio_sel = st.selectbox("Año:", anios_disp) if anios_disp else None
@@ -381,11 +387,9 @@ if archivo is not None:
             format_func=lambda x: etiquetas_sem[x]
         )
 
-    # Filtrar la semana seleccionada
     df_sem = df_anio[df_anio["#SEMANA"] == semana_sel].copy()
     semana_num = str(int(semana_sel))
 
-    # SEGUNDO FILTRO: Reporte Eventos == SI y Reporte SEN == SI
     df_rel = df_sem[df_sem["Reporte Eventos"] == "SI"].sort_values(by=["FECHA_DT", "ITEM"])
     df_sen = df_sem[df_sem["Reporte SEN"] == "SI"]
 
@@ -398,7 +402,6 @@ if archivo is not None:
     c3.metric("Minutos relevantes", f"{total_min} min")
     c4.metric("Carreras afectadas", f"{total_car}")
 
-    # Auditoría preventiva de eventos técnicos marcados como NO
     posibles_omitidos = df_sem[
         (df_sem["Reporte Eventos"] != "SI")
         & (df_sem["AREA"].isin(["MR", "SEÑ", "CCM", "TEL", "VYO"]))
@@ -426,11 +429,11 @@ if archivo is not None:
 
     if st.button("Generar Reporte Semanal", type="primary"):
         if not api_key:
-            st.error("Falta configurar GEMINI_API_KEY en los Secrets de Streamlit.")
+            st.error("Falta configurar GROQ_API_KEY en los Secrets de Streamlit.")
         else:
             with st.spinner("Redactando correo semanal..."):
                 try:
-                    cuerpo = generar_redaccion_gemini(
+                    cuerpo = generar_redaccion_groq(
                         api_key, saludo_sel, semana_num, total_min, total_car, df_rel, disponibilidad_txt
                     )
                     nota_cierre = (
