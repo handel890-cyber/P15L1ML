@@ -296,6 +296,21 @@ DISPONIBILIDAD DE FLOTA REPORTADA:
 """
 
     try:
+        # Detectar automáticamente los modelos de texto activos en tu cuenta de Groq
+        modelos_api = [m.id for m in client.models.list().data]
+        excluir = ("whisper", "tts", "guard", "playai", "embed", "moderation", "audio")
+        modelos_texto = [m for m in modelos_api if not any(x in m.lower() for x in excluir)]
+
+        if not modelos_texto:
+            raise RuntimeError(f"No se encontraron modelos de texto activos. Disponibles: {modelos_api}")
+
+        # Priorizar modelos grandes de Llama / Qwen / GPT-OSS si existen; si no, usar el primero disponible
+        preferencias = ("llama-4", "llama-3.3", "llama-3.1-70b", "qwen", "gpt-oss", "llama-3.1-8b")
+        modelo_elegido = next(
+            (m for pref in preferencias for m in modelos_texto if pref in m.lower()),
+            modelos_texto[0]
+        )
+
         chat_completion = client.chat.completions.create(
             messages=[
                 {
@@ -307,19 +322,18 @@ DISPONIBILIDAD DE FLOTA REPORTADA:
                     "content": prompt
                 }
             ],
-            model="llama-3.3-70b-versatile",
+            model=modelo_elegido,
             temperature=0.1,
         )
         return chat_completion.choices[0].message.content.strip()
     except Exception as e:
         raise RuntimeError(f"Error de API Groq: {e}")
 
-
 # --- INTERFAZ STREAMLIT ---
 st.title("Generador Automático de Reporte Semanal - L1ML")
 
 api_key = obtener_secreto("GROQ_API_KEY") or obtener_secreto("GEMINI_API_KEY")
-password_app = obtener_secreto("APP_PASSWORD", "L1ML2026")
+password_app = obtener_secreto("APP_PASSWORD", "L1ML")
 
 with st.sidebar:
     st.header("Acceso y Configuración")
