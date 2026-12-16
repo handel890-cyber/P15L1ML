@@ -3,6 +3,7 @@ import os
 import pandas as pd
 import streamlit as st
 from google import genai
+from google.genai import errors as genai_errors
 
 st.set_page_config(page_title="Generador de Reporte Semanal - L1ML", layout="wide")
 
@@ -15,20 +16,24 @@ MESES_ES = {
     7: "JUL", 8: "AGO", 9: "SEP", 10: "OCT", 11: "NOV", 12: "DIC"
 }
 
+
 def obtener_secreto(clave: str, default: str = "") -> str:
     try:
         return st.secrets.get(clave, os.getenv(clave, default))
     except Exception:
         return os.getenv(clave, default)
 
+
 def formatear_fecha_es(fecha):
     if pd.isna(fecha):
         return "Fecha sin definir"
     return f"{DIAS_ES[fecha.weekday()]} {fecha.day:02d} {MESES_ES[fecha.month]}"
 
+
 @st.cache_data(show_spinner=False)
 def obtener_hojas_excel(file_bytes: bytes) -> list:
     return pd.ExcelFile(io.BytesIO(file_bytes)).sheet_names
+
 
 @st.cache_data(show_spinner=False)
 def cargar_y_limpiar_hoja(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
@@ -37,7 +42,7 @@ def cargar_y_limpiar_hoja(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
     df = df.loc[:, ~df.columns.str.startswith("Unnamed:")]
     df = df.dropna(how="all")
 
-    # Respaldo: reconstruir filas partidas si alguien sube un recorte mal pegado
+    # Respaldo: reconstruir filas partidas si alguien sube un recorte con saltos de línea
     tiene_partidas = (
         "FECHA" in df.columns
         and df["FECHA"].isna().any()
@@ -120,6 +125,7 @@ def cargar_y_limpiar_hoja(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
 
     return df
 
+
 def clasificar_evento_sen(row, dividir_ocupacion: bool = False) -> str:
     ev = row.get("EVENTO", "")
     diag = row.get("DIAGNÓSTICO", "").upper()
@@ -159,6 +165,7 @@ def clasificar_evento_sen(row, dividir_ocupacion: bool = False) -> str:
     if dividir_ocupacion and ("PERMANENTE" in desc or rep_ev == "SI"):
         return "Ocupación Permanente"
     return "Ocupación Intempestiva" if dividir_ocupacion else "Ocupación CV"
+
 
 def calcular_bloque_sen(df_sem: pd.DataFrame, dividir_ocupacion: bool = False) -> str:
     sen_df = df_sem[df_sem["Reporte SEN"] == "SI"].copy()
@@ -203,6 +210,7 @@ def calcular_bloque_sen(df_sem: pd.DataFrame, dividir_ocupacion: bool = False) -
 
     return "\n".join(lineas)
 
+
 def generar_redaccion_gemini(
     api_key: str,
     saludo: str,
@@ -212,7 +220,13 @@ def generar_redaccion_gemini(
     eventos_df: pd.DataFrame,
     disponibilidad: str
 ) -> str:
-    client = genai.Client(api_key=api_key)
+    clave_limpia = api_key.strip().strip('"').strip("'")
+
+    # Claves AQ. pertenecen a Vertex AI; claves AIza pertenecen a Google AI Studio
+    if clave_limpia.startswith("AQ."):
+        client = genai.Client(vertexai=True, api_key=clave_limpia)
+    else:
+        client = genai.Client(api_key=clave_limpia)
 
     registros_texto = []
     for _, r in eventos_df.iterrows():
@@ -288,11 +302,15 @@ DISPONIBILIDAD DE FLOTA REPORTADA:
 {disponibilidad if disponibilidad.strip() else "Sin observaciones de disponibilidad."}
 """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-    )
-    return response.text.strip()
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        return response.text.strip()
+    except genai_errors.APIError as e:
+        raise RuntimeError(f"Error de API Gemini (HTTP {e.code}): {e.message}")
+
 
 # --- INTERFAZ STREAMLIT ---
 st.title("Generador Automático de Reporte Semanal - L1ML")
@@ -352,7 +370,6 @@ if archivo is not None:
         st.error("No se encontró la columna '#SEMANA' (Columna M) con datos válidos en esta hoja.")
         st.stop()
 
-    # Armar etiquetas con rango de fechas por semana para confirmar visualmente
     etiquetas_sem = {}
     for sem in semanas_disp:
         fechas_s = df_anio.loc[df_anio["#SEMANA"] == sem, "FECHA_DT"].dropna()
@@ -417,21 +434,24 @@ if archivo is not None:
             st.error("Falta configurar GEMINI_API_KEY en los Secrets de Streamlit.")
         else:
             with st.spinner("Redactando correo semanal..."):
-                cuerpo = generar_redaccion_gemini(
-                    api_key, saludo_sel, semana_num, total_min, total_car, df_rel, disponibilidad_txt
-                )
-                nota_cierre = (
-                    "Notas:\n"
-                    "Se consideran los eventos comprendidos de lunes a domingo con la finalidad de estar alineados a la información que presenta el PCO.\n\n"
-                    "Saludos,"
-                )
-                reporte_final = f"{cuerpo}\n\n{bloque_sen_preview}\n\n{nota_cierre}"
+                try:
+                    cuerpo = generar_redaccion_gemini(
+                        api_key, saludo_sel, semana_num, total_min, total_car, df_rel, disponibilidad_txt
+                    )
+                    nota_cierre = (
+                        "Notas:\n"
+                        "Se consideran los eventos comprendidos de lunes a domingo con la finalidad de estar alineados a la información que presenta el PCO.\n\n"
+                        "Saludos,"
+                    )
+                    reporte_final = f"{cuerpo}\n\n{bloque_sen_preview}\n\n{nota_cierre}"
 
-                st.subheader(f"Reporte SEM {semana_num} listo para copiar")
-                st.text_area("Resultado:", value=reporte_final, height=580)
-                st.download_button(
-                    "Descargar en .txt",
-                    data=reporte_final,
-                    file_name=f"Reporte_SEM{semana_num}_{anio_sel}.txt",
-                    mime="text/plain"
-                )
+                    st.subheader(f"Reporte SEM {semana_num} listo para copiar")
+                    st.text_area("Resultado:", value=reporte_final, height=580)
+                    st.download_button(
+                        "Descargar en .txt",
+                        data=reporte_final,
+                        file_name=f"Reporte_SEM{semana_num}_{anio_sel or '2026'}.txt",
+                        mime="text/plain"
+                    )
+                except Exception as e:
+                    st.error(str(e))
