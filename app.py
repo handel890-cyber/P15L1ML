@@ -1,4 +1,5 @@
 import io
+import re
 import os
 import pandas as pd
 import streamlit as st
@@ -208,6 +209,24 @@ def calcular_bloque_sen(df_sem: pd.DataFrame, dividir_ocupacion: bool = False) -
     return "\n".join(lineas)
 
 
+def limpiar_descripcion_para_ia(texto: str) -> str:
+    """Elimina listas extensas de carreras afectadas y relleno antes de enviar a la IA."""
+    if not texto:
+        return ""
+    # Cortar listas largas de carreras demoradas/canceladas/consecuencias
+    texto = re.sub(
+        r"(?is)(Ocasionando\s+(?:demoras?|las\s+siguientes\s+carreras)|Consecuencias?)\s*[:\-].*?(?=\n[A-ZÁÉÍÓÚ]|\Z)",
+        "",
+        texto,
+    )
+    # Quitar líneas de relleno
+    lineas = [
+        l.strip() for l in texto.splitlines()
+        if l.strip() and not re.match(r"(?i)^(pérdida de:?|\d+\s*minutos?,?\s*por demoras en el trayecto\.?)$", l.strip())
+    ]
+    return " ".join(lineas)[:1200]
+
+
 def generar_redaccion_groq(
     api_key: str,
     saludo: str,
@@ -222,56 +241,29 @@ def generar_redaccion_groq(
 
     registros_texto = []
     for _, r in eventos_df.iterrows():
+        desc_limpia = limpiar_descripcion_para_ia(r["DESCRIPCIÓN"])
+        diag_limpio = r["DIAGNÓSTICO"][:500]
+        trab_limpio = r["TRABAJOS REALIZADOS / ACCIÓN TOMADA"][:500]
         registros_texto.append(
             f"- Fecha: {r['FECHA_STR']} | Área: {r['AREA']} | Tren: {r['#TREN']} | "
             f"Evento: {r['EVENTO']} | CV: {r['CV IN']} | "
-            f"Minutos: {r['MINUTOS']} | Carreras: {r['CARRERAS']} | OT: {r['Pedido de Trabajo']}\n"
-            f"  Descripción: {r['DESCRIPCIÓN']}\n"
-            f"  Diagnóstico: {r['DIAGNÓSTICO']}\n"
-            f"  Trabajos realizados: {r['TRABAJOS REALIZADOS / ACCIÓN TOMADA']}"
+            f"Min: {r['MINUTOS']} | Car: {r['CARRERAS']} | OT: {r['Pedido de Trabajo']}\n"
+            f"  Desc: {desc_limpia}\n"
+            f"  Diag: {diag_limpio}\n"
+            f"  Trab: {trab_limpio}"
         )
 
     prompt = f"""
-Eres un analista del Centro de Control de Mantenimiento (CCM) de Línea 1 del Metro de Lima.
-Redacta el cuerpo del correo semanal de eventos operacionales relevantes usando EXACTAMENTE los datos y cifras entregados.
+Redacta el correo semanal de eventos operacionales relevantes del CCM de Línea 1 del Metro de Lima usando EXACTAMENTE los datos entregados.
 
-EJEMPLOS REALES DE REFERENCIA (APRENDE ESTE ESTILO EXACTO):
+EJEMPLOS DE FORMATO EXACTO:
+• T05: 15:01 hrs., detenido en la estación PIN por indicación de JR abierto en la motriz 017. En coordinación con Técnico de MR se realizó reset de 1ST11 y 1ST22, superando la falla. Demora: 13 min.; Carreras: 01. MR: Debido a un error temporal en Tracción y Freno. Técnico realizó reset de térmicos 1ST11 y 1ST22, tren continuó su recorrido. (GYMF1969142)
+• Circuito de Vía PS4 (Entre CAA y PIR): 13:27 hrs. Ocupación CdV PS4. Operador del PCO realizó reset sin éxito y activó Call On M+25 sobre PS2 normalizando en PS6. A las 14:10 hrs. normaliza por sí solo. Demora: 14 min.; Carreras: 13. SEÑ: Ocupación CdV PS4. Intervención durante operación: Se realizó inspección encontrando funcionamiento normal.
+• AL1 SER08 ATO & AL3 SER05 VMA: Siendo las 19:33 hrs., Supervisor del CCM reportó disparo con bloqueo en AL1 de ATO y AL3 de VMA. A las 19:36 hrs. se restableció la energía. Demora: 27 min.; Carreras: 03. CCM: Apertura sin recierre en VICOS RSC. Se restablece cerrando interruptores extra rápidos. (AL3 SER05 VMA GYMF1972089 / AL1 SER08 ATO GYMF1972088)
+• Disponibilidad AM: Debido a falla de torno fosa, T31 no ingresa a servicio. A consecuencia, la hora punta inicia con 39 TRENES. TREN31 queda indisponible durante toda la hora punta AM.
+• Disponibilidad PM: Debido a falla técnica, T31 no ingresa a servicio. A consecuencia, la hora punta inicia con 39 TRENES. TREN31 retorna al servicio a las 18:24 hrs completando los 40 TRENES.
 
---- EJEMPLO 1 (Material Rodante - Tren) ---
-Entrada:
-Fecha: Sábado 17 OCT | Área: MR | Tren: 5 | Minutos: 13 | Carreras: 1 | OT: GYMF1969142
-Descripción: Tren N° 05, Carrera 1242, llegó con 13 minutos de atraso a la estación Bayóvar. Pérdida de: 05 Minutos, siendo las 15:01 h, detenido en la estación Parque Industrial por indicación de JR abierto y avería de circuito de alta tensión no reseteable en el panel de señales de la motriz 017. En coordinación con el Técnico de Material Rodante se realizó reset de los interruptores 1ST11 y 1ST22, logrando superar la falla. 09 Minutos, por demoras en el trayecto.
-Diagnóstico: Tren 05, detenido en la estacion Parque Indusrial por indicación de Jr abierto y ACAT en al motriz afectada 021, debido a un error temporal en la configuracion de Traccion y Freno.
-Trabajos realizados: El tecnico realizo reset de termicos 1ST11 y 1ST22 superando el evento, tren continuo con su recorrido.
-
-Salida esperada:
-• T05: 15:01 hrs., detenido en la estación PIN por indicación de JR abierto y avería de circuito de alta tensión no reseteable en el panel de señales de la motriz 017. En coordinación con el Técnico de MR se realizó reset de los interruptores 1ST11 y 1ST22, logrando superar la falla. Demora: 13 min.; Carreras: 01. MR: Debido a un error temporal en la configuración de Tracción y Freno. El técnico realizó reset de térmicos 1ST11 y 1ST22 superando el evento, tren continuó con su recorrido. (GYMF1969142)
-
---- EJEMPLO 2 (Señalización - Circuito de Vía / Agujas / Señales) ---
-Entrada:
-Fecha: Sábado 17 OCT | Área: SEÑ | Evento: OCUPACION CV | CV: PS4 | Minutos: 14 | Carreras: 13 | OT:
-Descripción: Siendo las 13:27 h, se produce la ocupación del circuito de vía PS4 de la estación Pirámide del Sol. El Operador del PCO realizó reset mediante comando del Sistema Bombardier, sin éxito. Seguido, activó el Call On dando la opción de M+25 ubicado sobre el circuito de vía PS2. Se procedió a tomar el M+25 normalizando sobre el circuito de vía PS6. Ocasionando demora a las siguientes carreras: 1182, 1184... Para el paso del Tren N° 33, Carrera 1194, cuando se activó el Call On, presentó Fail de ATP en el MMI de la motriz 209 cuando se encontraba ubicado en el circuito de vía PS4. El Operador del PCO autorizó al Conductor a realizar reset de ATP, logrando superar la falla. Siendo las 14:10 Hrs. El circuito PS4 normaliza por sí solo.
-Diagnóstico: SEÑALIZACION: Ocupación de Circuito de Vía PS4
-Trabajos realizados: SEÑALIZACION: Se realizó inspección de equipamiento encontrando su funcionamiento con normalidad.
-
-Salida esperada:
-• Circuito de Vía PS4 (Entre CAA y PIR): 13:27 hrs. Ocupación CdV PS4. Se produce la ocupación del circuito de vía PS4 de la estación PIR. El Operador del PCO realizó reset mediante comando del Sistema Bombardier, sin éxito. Seguido, activó el Call On dando la opción de M+25 ubicado sobre el circuito de vía PS2. Se procedió a tomar el M+25 normalizando sobre el circuito de vía PS6. Para el paso del Tren N° 33, Carrera 1194, cuando se activó el Call On, presentó Fail de ATP en el MMI de la motriz 209 cuando se encontraba ubicado en el circuito de vía PS4. El Operador del PCO autorizó al Conductor a realizar reset de ATP, logrando superar la falla. Siendo las 14:10 hrs. El circuito PS4 normaliza por sí solo. Demora: 14 min.; Carreras: 13. SEÑ: Ocupación CdV PS4. Intervención durante operación: Se realizó inspección de equipamiento encontrando su funcionamiento con normalidad.
-
---- EJEMPLO 3 (Energía / CCM) ---
-Entrada:
-Fecha: Martes 27 OCT | Área: CCM | Minutos: 27 | Carreras: 3 | OT: AL3 SER05 VMA GYMF1972089 / AL1 SER08 ATO GYMF1972088
-Descripción: Siendo las 19:33 h, El Supervisor del CCM reportó que se produjo un disparo con bloqueo en los alimentadores AL1 de Atocongo y AL3 de Villa María...
-Diagnóstico: A las 19:32:45 de acuerdo con el registro en el sistema VICOS RSC, se visualiza la apertura sin recierre...
-Trabajos realizados: Inmediatamente detectado que no cerraron los Interruptores...
-
-Salida esperada:
-• AL1 SER08 ATO & AL3 SER05 VMA: Siendo las 19:33 hrs., El Supervisor del CCM reportó que se produjo un disparo con bloqueo en los alimentadores AL1 de ATO y AL3 de VMA... Demora: 27 min.; Carreras: 03. CCM: De acuerdo con el registro en el sistema VICOS RSC... (AL3 SER05 VMA GYMF1972089 / AL1 SER08 ATO GYMF1972088)
-
---- EJEMPLO 4 (Disponibilidad AM / PM) ---
-• Disponibilidad AM: Debido a falla de torno fosa que ocasiona el atrapamiento del tren en torno fosa, T31 no ingresa a servicio. A consecuencia, la hora punta inicia con 39 TRENES. TREN31 queda indisponible durante toda la hora punta AM.
-• Disponibilidad PM: Debido a que continúa el atrapamiento del tren en torno fosa, T31 no ingresa a servicio. A consecuencia, la hora punta inicia con 39 TRENES. TREN31 retorna al servicio a las 18:24 hrs completando los 40 TRENES.
-
-REGLAS ESTRICTAS PARA ESTA GENERACIÓN:
+REGLAS:
 1. Inicia EXACTAMENTE con:
 {saludo}
 
@@ -279,24 +271,19 @@ Envío la información de los eventos operacionales más relevantes de la SEM{se
 
 SEMANA_{semana}
 
-2. Agrupa cronológicamente por día (ejemplo: "Lunes 30 NOV:", "Martes 01 DIC:").
-3. Solo incluye días que tengan al menos un evento técnico o una indisponibilidad de flota (omite días donde la disponibilidad estuvo completa o sin info y no hubo eventos).
-4. Usa SIEMPRE estas siglas oficiales de 3 letras para estaciones y patio:
-   Villa El Salvador=VES, Parque Industrial=PIN, Pumacahua=PUM, Villa María=VMA, María Auxiliadora=MAU, San Juan=SJN, Atocongo=ATO, Jorge Chávez=JCH, Ayacucho=AYA, Los Cabitos=CAB, Angamos=ANG, San Borja Sur=SBS, La Cultura=CUL, Nicolás Arriola=NAR, Gamarra=GAM, Miguel Grau=MIG, El Ángel=ELA, Presbítero Maestro=PRE, Caja de Agua=CAA, Pirámide del Sol=PIR, Los Jardines=JAR, Los Postes=POS, San Carlos=SCA, San Martín=SMA, Santa Rosa=SRO, Bayóvar=BAY, Patio Taller Villa el Salvador=PT VES.
-5. Usa "T03" en lugar de "Tren N° 03", "MR" en lugar de "Material Rodante", "CdV" en lugar de "circuito de vía", y "hrs." para horas.
-6. Limpia el texto: quita "Pérdida de:", "por demoras en el trayecto", y las listas extensas de números de carreras afectadas. Une Descripción + Diagnóstico + Trabajos realizados + (OT) al final si existe.
-7. NO incluyas "Eventos en Señalización" ni "Notas:" al final (el programa los agregará automáticamente).
-8. Entrega ÚNICAMENTE el texto final del correo, sin comentarios introductorios ni bloques de código markdown.
+2. Agrupa por día ("Lunes 30 NOV:", "Martes 01 DIC:"). Omite días sin eventos ni indisponibilidad.
+3. Siglas oficiales: VES, PIN, PUM, VMA, MAU, SJN, ATO, JCH, AYA, CAB, ANG, SBS, CUL, NAR, GAM, MIG, ELA, PRE, CAA, PIR, JAR, POS, SCA, SMA, SRO, BAY, PT VES.
+4. Usa "T03" (no "Tren N° 03"), "MR", "CdV", "hrs." y "(OT)" al final si existe.
+5. NO incluyas "Eventos en Señalización" ni "Notas:" (el sistema los agrega aparte). Entrega solo el texto del correo.
 
-EVENTOS DE LA SEMANA ({semana}):
-{chr(10).join(registros_texto) if registros_texto else "Ningún evento marcado para reporte."}
+EVENTOS SEM {semana}:
+{chr(10).join(registros_texto) if registros_texto else "Ningún evento marcado."}
 
-DISPONIBILIDAD DE FLOTA REPORTADA:
-{disponibilidad if disponibilidad.strip() else "Sin observaciones de disponibilidad."}
+DISPONIBILIDAD:
+{disponibilidad if disponibilidad.strip() else "Sin observaciones."}
 """
 
     try:
-        # Detectar automáticamente los modelos de texto activos en tu cuenta de Groq
         modelos_api = [m.id for m in client.models.list().data]
         excluir = ("whisper", "tts", "guard", "playai", "embed", "moderation", "audio")
         modelos_texto = [m for m in modelos_api if not any(x in m.lower() for x in excluir)]
@@ -304,7 +291,6 @@ DISPONIBILIDAD DE FLOTA REPORTADA:
         if not modelos_texto:
             raise RuntimeError(f"No se encontraron modelos de texto activos. Disponibles: {modelos_api}")
 
-        # Priorizar modelos grandes de Llama / Qwen / GPT-OSS si existen; si no, usar el primero disponible
         preferencias = ("llama-4", "llama-3.3", "llama-3.1-70b", "qwen", "gpt-oss", "llama-3.1-8b")
         modelo_elegido = next(
             (m for pref in preferencias for m in modelos_texto if pref in m.lower()),
@@ -328,7 +314,6 @@ DISPONIBILIDAD DE FLOTA REPORTADA:
         return chat_completion.choices[0].message.content.strip()
     except Exception as e:
         raise RuntimeError(f"Error de API Groq: {e}")
-
 # --- INTERFAZ STREAMLIT ---
 st.title("Generador Automático de Reporte Semanal - L1ML")
 
