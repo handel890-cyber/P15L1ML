@@ -1,10 +1,9 @@
 import io
 import os
 import re
-import time
 import pandas as pd
 import streamlit as st
-from groq import Groq
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Generador de Reporte Semanal - L1ML", layout="wide")
 
@@ -16,6 +15,39 @@ MESES_ES = {
     1: "ENE", 2: "FEB", 3: "MAR", 4: "ABR", 5: "MAY", 6: "JUN",
     7: "JUL", 8: "AGO", 9: "SEP", 10: "OCT", 11: "NOV", 12: "DIC"
 }
+
+# Siglas oficiales de estaciones y patio (ordenadas de mayor a menor longitud para evitar reemplazos parciales)
+SIGLAS_ESTACIONES = [
+    ("Patio Taller Villa el Salvador", "PT VES"),
+    ("Patio Taller Villa El Salvador", "PT VES"),
+    ("Parque Industrial", "PIN"),
+    ("Villa El Salvador", "VES"),
+    ("Villa el Salvador", "VES"),
+    ("María Auxiliadora", "MAU"),
+    ("Presbítero Maestro", "PRE"),
+    ("Pirámide del Sol", "PIR"),
+    ("Pirámides del Sol", "PIR"),
+    ("San Borja Sur", "SBS"),
+    ("Nicolás Arriola", "NAR"),
+    ("Caja de Agua", "CAA"),
+    ("Los Jardines", "JAR"),
+    ("Los Postes", "POS"),
+    ("San Carlos", "SCA"),
+    ("San Martín", "SMA"),
+    ("Santa Rosa", "SRO"),
+    ("Villa María", "VMA"),
+    ("Los Cabitos", "CAB"),
+    ("La Cultura", "CUL"),
+    ("Miguel Grau", "MIG"),
+    ("San Juan", "SJN"),
+    ("Atocongo", "ATO"),
+    ("Jorge Chávez", "JCH"),
+    ("Ayacucho", "AYA"),
+    ("Angamos", "ANG"),
+    ("Gamarra", "GAM"),
+    ("El Ángel", "ELA"),
+    ("Bayóvar", "BAY"),
+]
 
 
 def obtener_secreto(clave: str, default: str = "") -> str:
@@ -32,13 +64,15 @@ def formatear_fecha_es(fecha):
 
 
 def normalizar_binario(serie: pd.Series) -> pd.Series:
-    """Convierte 1/0 (o SI/NO) a enteros 1 y 0."""
     s = (
         serie.fillna(0)
         .astype(str)
         .str.strip()
         .str.upper()
-        .replace({"SI": "1", "SÍ": "1", "TRUE": "1", "NO": "0", "FALSE": "0", "NAN": "0", "NONE": "0", "": "0"})
+        .replace({
+            "SI": "1", "SÍ": "1", "TRUE": "1",
+            "NO": "0", "FALSE": "0", "NAN": "0", "NONE": "0", "": "0"
+        })
     )
     return pd.to_numeric(s, errors="coerce").fillna(0).astype(int)
 
@@ -50,7 +84,6 @@ def obtener_hojas_excel(file_bytes: bytes) -> list:
 
 @st.cache_data(show_spinner=False)
 def cargar_p15(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
-    # Detectar automáticamente en qué fila están los encabezados (fila 2 en Nuevo Reporte P15)
     preview = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sheet_name, header=None, nrows=6)
     header_row = 0
     for idx in range(len(preview)):
@@ -64,38 +97,24 @@ def cargar_p15(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
     df = df.loc[:, ~df.columns.str.startswith("Unnamed:")]
     df = df.dropna(how="all")
 
-    # Filtrar filas reales (evita las filas vacías que Excel evalúa como Año = 1900)
     df["Fecha_DT"] = pd.to_datetime(df["Fecha"], errors="coerce") if "Fecha" in df.columns else pd.NaT
     df["Año"] = pd.to_numeric(df.get("Año"), errors="coerce").astype("Int64")
     df["Semana"] = pd.to_numeric(df.get("Semana"), errors="coerce").astype("Int64")
     df = df[df["Fecha_DT"].notna() & (df["Año"] > 1900)].copy()
 
-    # Identificador correlativo para ordenamiento estable
     if "N° Reporte" in df.columns:
         df["N° Reporte"] = pd.to_numeric(df["N° Reporte"], errors="coerce").fillna(0).astype(int)
     else:
         df["N° Reporte"] = range(1, len(df) + 1)
 
-    # Normalizar banderas 1 / 0
     for col in ["Desalojo", "Disparo", "JR Abierto", ">= 10 Carreras", "Correo", "Eventos", "Señalización"]:
-        if col in df.columns:
-            df[col] = normalizar_binario(df[col])
-        else:
-            df[col] = 0
+        df[col] = normalizar_binario(df[col]) if col in df.columns else 0
 
-    # Normalizar numéricos
     for col in ["Minutos", "Total Carreras"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
-        else:
-            df[col] = 0
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int) if col in df.columns else 0
 
-    # Normalizar textos
     for col in ["Reporte P15", "Diagnóstico", "Acción", "Area", "Tren", "CdV", "AG", "Evento", "Resumen"]:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str).str.strip()
-        else:
-            df[col] = ""
+        df[col] = df[col].fillna("").astype(str).str.strip() if col in df.columns else ""
 
     df["Area"] = df["Area"].str.upper()
 
@@ -141,10 +160,7 @@ def cargar_disponibilidad(file_bytes: bytes) -> pd.DataFrame:
     df = df[df["Fecha_DT"].notna() & (df["Año"] > 1900)].copy()
 
     for col in ["Periodo", "Area", "Tren", "Resumen"]:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str).str.strip()
-        else:
-            df[col] = ""
+        df[col] = df[col].fillna("").astype(str).str.strip() if col in df.columns else ""
 
     df["Periodo"] = df["Periodo"].str.upper()
     df["Fecha_STR"] = df["Fecha_DT"].apply(formatear_fecha_es)
@@ -172,7 +188,6 @@ def clasificar_evento_sen(row, dividir_ocupacion: bool = True) -> str:
     if "INTEMPESTIVA" in ev or "OCUPACI" in ev:
         return "Ocupación Intempestiva" if dividir_ocupacion else "Ocupación CV"
 
-    # Respaldo si Evento viniera vacío
     texto = f"{diag} {desc}"
     if "AGUJA" in texto or "CAMBIAV" in texto:
         return "Agujas sin comprobación"
@@ -231,56 +246,108 @@ def calcular_bloque_sen(df_sem: pd.DataFrame, dividir_ocupacion: bool = True) ->
     return "\n".join(lineas)
 
 
-def limpiar_solo_lista_carreras(texto: str) -> str:
+def limpiar_y_estandarizar_texto(texto: str) -> str:
+    """Limpia relleno, estandariza T0x, CdV, hrs. y aplica siglas de estaciones."""
     if not texto:
         return ""
-    texto = re.sub(
+    t = str(texto)
+
+    # Quitar líneas de "Pérdida de:" o "...por demoras en el trayecto."
+    t = re.sub(r"(?im)^\s*pérdida de:?\s*$", "", t)
+    t = re.sub(r"(?im)^\s*\d+\s*minutos?,?\s*por demoras en el trayecto\.?\s*$", "", t)
+    t = re.sub(r"(?i),?\s*\d+\s*minutos?,?\s*por demoras en el trayecto\.?", ".", t)
+
+    # Quitar listas largas de carreras
+    t = re.sub(
         r"(?is)(Ocasionando\s+(?:demoras?\s+a\s+las?\s+siguientes?\s+carreras?|las?\s+siguientes?\s+carreras?\s+canceladas?)|Consecuencias?)\s*[:\-]\s*[\dA-Za-z,\sy\.]+",
         "",
-        texto,
-    )
-    return texto.strip()
-
-
-def seleccionar_modelo_groq(client: Groq) -> str:
-    modelos_api = [m.id for m in client.models.list().data]
-    excluir = ("whisper", "tts", "guard", "playai", "embed", "moderation", "audio")
-    modelos_texto = [m for m in modelos_api if not any(x in m.lower() for x in excluir)]
-    if not modelos_texto:
-        raise RuntimeError(f"No se encontraron modelos de texto activos. Disponibles: {modelos_api}")
-
-    preferencias = ("llama-4", "llama-3.3", "llama-3.1-70b", "qwen", "gpt-oss", "llama-3.1-8b")
-    return next(
-        (m for pref in preferencias for m in modelos_texto if pref in m.lower()),
-        modelos_texto[0]
+        t,
     )
 
+    # Estandarizar Tren N° X -> T0X (si tiene 1 dígito) o TX (si tiene 2)
+    def _fmt_tren(match):
+        num = int(match.group(1))
+        return f"T{num:02d}" if num < 10 else f"T{num}"
 
-def llamar_groq_con_reintento(client: Groq, modelo: str, prompt: str, max_reintentos: int = 3) -> str:
-    for intento in range(max_reintentos):
-        try:
-            chat_completion = client.chat.completions.create(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "Eres un analista del CCM de Línea 1 del Metro de Lima. Respondes ÚNICAMENTE con el bloque redactado del día solicitado, sin saludos ni comentarios extra."
-                    },
-                    {"role": "user", "content": prompt}
-                ],
-                model=modelo,
-                temperature=0.1,
-            )
-            return chat_completion.choices[0].message.content.strip()
-        except Exception as e:
-            msg = str(e)
-            if ("429" in msg or "rate_limit" in msg) and intento < max_reintentos - 1:
-                time.sleep(20)
-                continue
-            raise RuntimeError(f"Error de API Groq: {e}")
+    t = re.sub(r"(?i)\btren(?:es)?\s*(?:n[°ºo.]*)?\s*0?(\d{1,2})\b", _fmt_tren, t)
+
+    # Estandarizar horas y circuito de vía
+    t = re.sub(r"\b(\d{1,2}:\d{2})\s*h(?:rs?)?\b", r"\1 hrs.", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bcircuito de v[ií]a\b", "CdV", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bMaterial Rodante\b", "MR", t, flags=re.IGNORECASE)
+
+    # Reemplazar nombres de estaciones por siglas oficiales
+    for nombre, sigla in SIGLAS_ESTACIONES:
+        t = re.sub(r"\b" + re.escape(nombre) + r"\b", sigla, t, flags=re.IGNORECASE)
+
+    # Colapsar espacios y saltos excesivos
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
 
 
-def generar_reporte_por_dias(
-    api_key: str,
+def formatear_vinieta_evento(row) -> str:
+    """Construye una viñeta limpia a partir de Reporte P15, Diagnóstico, Acción y Pedido de Trabajo."""
+    resumen_previo = str(row.get("Resumen", "")).strip()
+    if resumen_previo:
+        base = limpiar_y_estandarizar_texto(resumen_previo)
+        if not base.startswith("•"):
+            base = f"• {base}"
+        return base
+
+    area = str(row.get("Area", "")).strip().upper()
+    tren_raw = str(row.get("Tren", "")).strip()
+    cdv = str(row.get("CdV", "")).strip()
+    ag = str(row.get("AG", "")).strip()
+    mins = int(row.get("Minutos", 0))
+    carr = int(row.get("Total Carreras", 0))
+    ot = str(row.get("Pedido de Trabajo", "")).strip()
+
+    desc = limpiar_y_estandarizar_texto(row.get("Reporte P15", ""))
+    diag = limpiar_y_estandarizar_texto(row.get("Diagnóstico", ""))
+    acc = limpiar_y_estandarizar_texto(row.get("Acción", ""))
+
+    # Cabecera de viñeta según área/equipo
+    encabezado_item = ""
+    if tren_raw:
+        m = re.search(r"(\d+)", tren_raw)
+        if m:
+            n = int(m.group(1))
+            encabezado_item = f"T{n:02d}" if n < 10 else f"T{n}"
+        else:
+            encabezado_item = tren_raw
+    elif cdv:
+        encabezado_item = f"CdV {cdv}"
+    elif ag:
+        encabezado_item = f"Cambiavías {ag}"
+    elif area:
+        encabezado_item = area
+
+    # Quitar prefijo repetido si la descripción ya empieza con el mismo tren/código
+    if encabezado_item and desc.upper().startswith(encabezado_item.upper() + ":"):
+        desc = desc[len(encabezado_item) + 1:].strip()
+
+    cuerpo = desc
+    cierre_metricas = f"Demora: {mins:02d} min.; Carreras: {carr:02d}."
+    if cierre_metricas.lower() not in cuerpo.lower():
+        cuerpo = f"{cuerpo} {cierre_metricas}".strip()
+
+    detalle_tec = " ".join([p for p in [diag, acc] if p]).strip()
+    if detalle_tec:
+        tag_area = area if area else "CCM"
+        if not re.match(r"^(MR|SEÑ|SEN|CCM|TEL|VYO|OPER)\s*:", detalle_tec, flags=re.IGNORECASE):
+            detalle_tec = f"{tag_area}: {detalle_tec}"
+        cuerpo = f"{cuerpo} {detalle_tec}".strip()
+
+    if ot and f"({ot})" not in cuerpo:
+        cuerpo = f"{cuerpo} ({ot})".strip()
+
+    if encabezado_item:
+        return f"• {encabezado_item}: {cuerpo}"
+    return f"• {cuerpo}"
+
+
+def construir_reporte_completo(
     saludo: str,
     semana: str,
     total_min: int,
@@ -288,7 +355,7 @@ def generar_reporte_por_dias(
     eventos_df: pd.DataFrame,
     disp_df: pd.DataFrame,
     disp_extra: str,
-    usar_resumen_existente: bool = False
+    bloque_sen: str
 ) -> str:
     encabezado = (
         f"{saludo}\n\n"
@@ -297,7 +364,6 @@ def generar_reporte_por_dias(
         f"SEMANA_{semana}"
     )
 
-    # Reunir todos los días que tengan eventos (Eventos==1) o registros en Disponibilidad
     fechas_ev = eventos_df[["Fecha_DT", "Fecha_STR"]] if not eventos_df.empty else pd.DataFrame(columns=["Fecha_DT", "Fecha_STR"])
     fechas_dp = disp_df[["Fecha_DT", "Fecha_STR"]] if not disp_df.empty else pd.DataFrame(columns=["Fecha_DT", "Fecha_STR"])
 
@@ -308,102 +374,84 @@ def generar_reporte_por_dias(
         .to_dict("records")
     )
 
-    if not dias_unicos:
-        return encabezado
-
-    client = None
-    modelo = None
     bloques_dias = []
-    barra = st.progress(0, text="Generando reporte día por día...")
-    total_pasos = len(dias_unicos)
+    for dia in dias_unicos:
+        f_str = dia["Fecha_STR"]
+        sub_ev = eventos_df[eventos_df["Fecha_STR"] == f_str] if not eventos_df.empty else pd.DataFrame()
+        sub_dp = disp_df[disp_df["Fecha_STR"] == f_str] if not disp_df.empty else pd.DataFrame()
 
-    for idx, dia_info in enumerate(dias_unicos):
-        fecha_str = dia_info["Fecha_STR"]
-        barra.progress(idx / total_pasos, text=f"Procesando {fecha_str} ({idx + 1}/{total_pasos})...")
-
-        sub_ev = eventos_df[eventos_df["Fecha_STR"] == fecha_str]
-        sub_dp = disp_df[disp_df["Fecha_STR"] == fecha_str] if not disp_df.empty else pd.DataFrame()
-
-        # Caso 1: Día que solo tiene Disponibilidad (sin eventos en P15) -> no gasta tokens
-        if sub_ev.empty and not sub_dp.empty:
-            vinetas = [f"• {r['Resumen']}" for _, r in sub_dp.iterrows() if r["Resumen"]]
-            if vinetas:
-                bloques_dias.append(f"{fecha_str}:\n" + "\n".join(vinetas))
-            continue
-
-        # Caso 2: Si el usuario activó reutilizar la columna Resumen y todos los eventos del día ya la tienen
-        if usar_resumen_existente and not sub_ev.empty and (sub_ev["Resumen"] != "").all():
-            vinetas = []
-            for _, r in sub_dp[sub_dp["Periodo"] == "AM"].iterrows() if not sub_dp.empty else []:
+        vinetas = []
+        # Disponibilidad AM primero
+        if not sub_dp.empty:
+            for _, r in sub_dp[sub_dp["Periodo"] == "AM"].iterrows():
                 if r["Resumen"]:
-                    vinetas.append(f"• {r['Resumen']}")
+                    vinetas.append(f"• {limpiar_y_estandarizar_texto(r['Resumen'])}")
+
+        # Eventos del día
+        if not sub_ev.empty:
             for _, r in sub_ev.iterrows():
-                vinetas.append(f"• {r['Resumen']}")
-            for _, r in sub_dp[sub_dp["Periodo"] != "AM"].iterrows() if not sub_dp.empty else []:
+                vinetas.append(formatear_vinieta_evento(r))
+
+        # Disponibilidad PM o sin periodo después
+        if not sub_dp.empty:
+            for _, r in sub_dp[sub_dp["Periodo"] != "AM"].iterrows():
                 if r["Resumen"]:
-                    vinetas.append(f"• {r['Resumen']}")
-            bloques_dias.append(f"{fecha_str}:\n" + "\n".join(vinetas))
-            continue
+                    vinetas.append(f"• {limpiar_y_estandarizar_texto(r['Resumen'])}")
 
-        # Caso 3: Redacción con Groq para el día completo (sin recortar texto)
-        if client is None:
-            clave_limpia = api_key.strip().strip('"').strip("'")
-            client = Groq(api_key=clave_limpia)
-            modelo = seleccionar_modelo_groq(client)
+        if vinetas:
+            bloques_dias.append(f"{f_str}:\n" + "\n".join(vinetas))
 
-        registros_dia = []
-        for _, r in sub_ev.iterrows():
-            registros_dia.append(
-                f"- Área: {r['Area']} | Tren: {r['Tren']} | Evento: {r['Evento']} | CdV: {r['CdV']} | AG: {r['AG']} | "
-                f"Minutos: {r['Minutos']} | Carreras: {r['Total Carreras']} | OT: {r['Pedido de Trabajo']}\n"
-                f"  Descripción completa: {limpiar_solo_lista_carreras(r['Reporte P15'])}\n"
-                f"  Diagnóstico completo: {r['Diagnóstico']}\n"
-                f"  Acción / Trabajos: {r['Acción']}"
-            )
+    cuerpo_dias = "\n\n".join(bloques_dias)
+    extra_seccion = f"\n\nDisponibilidad adicional:\n{disp_extra.strip()}" if disp_extra and disp_extra.strip() else ""
+    nota_cierre = (
+        "Notas:\n"
+        "Se consideran los eventos comprendidos de lunes a domingo con la finalidad de estar alineados a la información que presenta el PCO.\n\n"
+        "Saludos,"
+    )
 
-        disp_hoja_txt = "\n".join(
-            [f"- [{r['Periodo']}] {r['Resumen']}" for _, r in sub_dp.iterrows() if r["Resumen"]]
-        ) if not sub_dp.empty else ""
-
-        prompt_dia = f"""
-Redacta ÚNICAMENTE el bloque correspondiente al día "{fecha_str}:" usando EXACTAMENTE los datos completos entregados.
-
-EJEMPLOS REALES DE FORMATO:
-• T05: 15:01 hrs., detenido en la estación PIN por indicación de JR abierto y avería de circuito de alta tensión no reseteable en el panel de señales de la motriz 017. En coordinación con el Técnico de MR se realizó reset de los interruptores 1ST11 y 1ST22, logrando superar la falla. Demora: 13 min.; Carreras: 01. MR: Debido a un error temporal en la configuración de Tracción y Freno. El técnico realizó reset de térmicos 1ST11 y 1ST22 superando el evento, tren continuó con su recorrido. (GYMF1969142)
-• Circuito de Vía PS4 (Entre CAA y PIR): 13:27 hrs. Ocupación CdV PS4. Se produce la ocupación del circuito de vía PS4 de la estación PIR. El Operador del PCO realizó reset mediante comando del Sistema Bombardier, sin éxito. Seguido, activó el Call On dando la opción de M+25 ubicado sobre el circuito de vía PS2. Se procedió a tomar el M+25 normalizando sobre el circuito de vía PS6. Siendo las 14:10 hrs. el circuito PS4 normaliza por sí solo. Demora: 14 min.; Carreras: 13. SEÑ: Ocupación CdV PS4. Intervención durante operación: Se realizó inspección de equipamiento encontrando su funcionamiento con normalidad.
-• AL1 SER08 ATO & AL3 SER05 VMA: Siendo las 19:33 hrs., el Supervisor del CCM reportó un disparo con bloqueo en los alimentadores AL1 de ATO y AL3 de VMA. A las 19:36 hrs. se restableció la energía. Demora: 27 min.; Carreras: 03. CCM: De acuerdo con el registro en VICOS RSC, se visualiza apertura sin recierre... (AL3 SER05 VMA GYMF1972089 / AL1 SER08 ATO GYMF1972088)
-• Disponibilidad AM: Debido a falla técnica T27 no ingresa a servicio. A consecuencia, la hora punta inicia con 39 TRENES. TREN27 queda indisponible durante toda la hora punta AM.
-
-REGLAS ESTRICTAS:
-1. Empieza EXACTAMENTE con la línea: {fecha_str}:
-2. Usa SIEMPRE estas siglas de 3 letras: VES, PIN, PUM, VMA, MAU, SJN, ATO, JCH, AYA, CAB, ANG, SBS, CUL, NAR, GAM, MIG, ELA, PRE, CAA, PIR, JAR, POS, SCA, SMA, SRO, BAY, PT VES.
-3. Usa "T03" (no "Tren N° 03"), "MR", "CdV", "hrs." y "(OT)" al final si existe.
-4. Si hay registros de Disponibilidad para este día ({fecha_str}), inclúyelos como viñetas ("• Disponibilidad AM/PM: ...") en orden cronológico.
-5. NO pongas saludo, ni totales semanales, ni "Eventos en Señalización", ni "Notas:".
-
-EVENTOS DEL DÍA {fecha_str}:
-{chr(10).join(registros_dia)}
-
-DISPONIBILIDAD REGISTRADA EN EL EXCEL PARA {fecha_str}:
-{disp_hoja_txt if disp_hoja_txt else "Ninguna en hoja Disponibilidad."}
-
-DISPONIBILIDAD ADICIONAL (usar solo si corresponde a {fecha_str}):
-{disp_extra if disp_extra.strip() else "Ninguna."}
-"""
-        bloque = llamar_groq_con_reintento(client, modelo, prompt_dia)
-        bloques_dias.append(bloque)
-
-    barra.progress(1.0, text="¡Reporte completado!")
-    barra.empty()
-
-    return f"{encabezado}\n\n" + "\n\n".join(bloques_dias)
+    partes = [encabezado]
+    if cuerpo_dias:
+        partes.append(cuerpo_dias)
+    if extra_seccion:
+        partes.append(extra_seccion.strip())
+    partes.append(bloque_sen)
+    partes.append(nota_cierre)
+    return "\n\n".join(partes)
 
 
-# --- INTERFAZ STREAMLIT ---
-st.title("Generador Automático de Reporte Semanal - L1ML")
+def boton_copiar_texto(texto: str, key_id: str = "copy_btn"):
+    """Botón HTML/JS para copiar el texto completo al portapapeles sin cambiar de pestaña."""
+    import json
+    payload = json.dumps(texto)
+    html = f"""
+    <button id="{key_id}" onclick="copiar_{key_id}()" style="
+        background-color: #0f766e;
+        color: white;
+        border: none;
+        padding: 8px 16px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 14px;
+    ">Copiar reporte al portapapeles</button>
+    <span id="msg_{key_id}" style="margin-left: 10px; font-size: 13px; color: #0f766e;"></span>
+    <script>
+    function copiar_{key_id}() {{
+        const txt = {payload};
+        navigator.clipboard.writeText(txt).then(() => {{
+            document.getElementById("msg_{key_id}").innerText = "Copiado";
+            setTimeout(() => {{ document.getElementById("msg_{key_id}").innerText = ""; }}, 2500);
+        }});
+    }}
+    </script>
+    """
+    components.html(html, height=45)
 
-api_key = obtener_secreto("GROQ_API_KEY") or obtener_secreto("GEMINI_API_KEY")
+
+st.title("Generador de Reporte Semanal - L1ML")
+
 password_app = obtener_secreto("APP_PASSWORD", "L1ML2026")
+gem_url = obtener_secreto("GEM_URL", "https://gemini.google.com/gems")
 
 with st.sidebar:
     st.header("Acceso y Configuración")
@@ -423,12 +471,6 @@ with st.sidebar:
     )
     dividir_oc = formato_sen.startswith("Separado")
 
-    usar_resumen = st.checkbox(
-        "Usar columna 'Resumen' si ya está redactada en el Excel",
-        value=False,
-        help="Si activas esto, los días cuyos eventos ya tengan texto en la columna Resumen no se envían a la IA."
-    )
-
     archivo = st.file_uploader("Sube el Nuevo Reporte P15 (.xlsx)", type=["xlsx"])
 
 if archivo is not None:
@@ -444,7 +486,6 @@ if archivo is not None:
         df_full = cargar_p15(file_bytes, hoja_sel)
         df_disp_full = cargar_disponibilidad(file_bytes)
 
-    # PRIMER FILTRO: Año y Semana
     anios_disp = sorted(df_full["Año"].dropna().unique().tolist(), reverse=True)
     with col_a:
         anio_sel = st.selectbox("Año:", anios_disp) if anios_disp else None
@@ -472,7 +513,6 @@ if archivo is not None:
             format_func=lambda x: etiquetas_sem[x]
         )
 
-    # Filtrar por Año y Semana
     df_sem = df_anio[df_anio["Semana"] == semana_sel].copy()
     df_disp_sem = (
         df_disp_full[(df_disp_full["Año"] == anio_sel) & (df_disp_full["Semana"] == semana_sel)].copy()
@@ -480,7 +520,6 @@ if archivo is not None:
     )
     semana_num = str(int(semana_sel))
 
-    # SEGUNDO FILTRO (1 = SI, 0 = NO): Eventos, Señalización y Correo
     df_rel = df_sem[df_sem["Eventos"] == 1].sort_values(by=["Fecha_DT", "N° Reporte"])
     df_sen = df_sem[df_sem["Señalización"] == 1]
     df_cor = df_sem[df_sem["Correo"] == 1]
@@ -495,7 +534,6 @@ if archivo is not None:
     c4.metric("Carreras afectadas", f"{total_car}")
     c5.metric("Correo = 1", f"{len(df_cor)}")
 
-    # Auditoría preventiva usando las nuevas banderas 1/0
     posibles_omitidos = df_sem[
         (df_sem["Eventos"] == 0)
         & (df_sem["Area"].isin(["MR", "SEN", "CCM", "TEL", "VYO"]))
@@ -535,42 +573,38 @@ if archivo is not None:
     with st.expander(f"Vista previa de Señalización (Señalización = 1 | {len(df_sen)} registros)"):
         st.code(bloque_sen_preview, language="text")
 
-    with st.expander(f"Ver registros marcados en Correo = 1 (antes Reporte Piero | {len(df_cor)} registros)"):
-        st.dataframe(
-            df_cor[["Fecha", "Area", "Tren", "Evento", "Minutos", "Total Carreras", "Eventos", "Señalización", "Diagnóstico"]],
-            use_container_width=True
-        )
-
     disp_extra = st.text_area(
-        "Disponibilidad adicional (opcional, solo si falta algo que no esté en la hoja 'Disponibilidad'):",
-        height=100,
-        placeholder="Déjalo vacío si toda la disponibilidad ya está cargada en la hoja 'Disponibilidad' del Excel."
+        "Disponibilidad adicional (opcional):",
+        height=85,
+        placeholder="Solo si falta alguna indisponibilidad que no esté en la hoja 'Disponibilidad'."
     )
 
     if st.button("Generar Reporte Semanal", type="primary"):
-        if not api_key and not usar_resumen:
-            st.error("Falta configurar GROQ_API_KEY en los Secrets de Streamlit.")
-        else:
-            with st.spinner("Generando correo semanal..."):
-                try:
-                    cuerpo = generar_reporte_por_dias(
-                        api_key, saludo_sel, semana_num, total_min, total_car,
-                        df_rel, df_disp_sem, disp_extra, usar_resumen_existente=usar_resumen
-                    )
-                    nota_cierre = (
-                        "Notas:\n"
-                        "Se consideran los eventos comprendidos de lunes a domingo con la finalidad de estar alineados a la información que presenta el PCO.\n\n"
-                        "Saludos,"
-                    )
-                    reporte_final = f"{cuerpo}\n\n{bloque_sen_preview}\n\n{nota_cierre}"
+        reporte_final = construir_reporte_completo(
+            saludo_sel, semana_num, total_min, total_car,
+            df_rel, df_disp_sem, disp_extra, bloque_sen_preview
+        )
+        st.session_state["reporte_generado"] = reporte_final
+        st.session_state["semana_generada"] = semana_num
 
-                    st.subheader(f"Reporte SEM {semana_num} listo para copiar")
-                    st.text_area("Resultado:", value=reporte_final, height=580)
-                    st.download_button(
-                        "Descargar en .txt",
-                        data=reporte_final,
-                        file_name=f"Reporte_SEM{semana_num}_{anio_sel}.txt",
-                        mime="text/plain"
-                    )
-                except Exception as e:
-                    st.error(str(e))
+    if "reporte_generado" in st.session_state:
+        sem_g = st.session_state.get("semana_generada", semana_num)
+        st.subheader(f"Reporte SEM {sem_g} (editable antes de copiar)")
+        texto_editado = st.text_area(
+            "Puedes ajustar cualquier detalle aquí mismo:",
+            value=st.session_state["reporte_generado"],
+            height=560
+        )
+
+        col_b1, col_b2, col_b3 = st.columns([2, 2, 2])
+        with col_b1:
+            boton_copiar_texto(texto_editado, key_id=f"copiar_sem_{sem_g}")
+        with col_b2:
+            st.download_button(
+                "Descargar en .txt",
+                data=texto_editado,
+                file_name=f"Reporte_SEM{sem_g}_{anio_sel}.txt",
+                mime="text/plain"
+            )
+        with col_b3:
+            st.link_button("Abrir Gems en Gemini", gem_url)
